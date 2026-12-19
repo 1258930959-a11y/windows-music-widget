@@ -1,4 +1,4 @@
-﻿# Muse 桌面音乐小组件 v2.2.5（拖进度无延迟）
+﻿# Muse 桌面音乐小组件 v2.3.2（汽水收藏快捷键）
 # 读取 Windows 系统媒体会话 (SMTC)，显示 Apple Music / Spotify / 浏览器等正在播放的内容。
 # 零依赖：只用 Windows 自带的 PowerShell + WPF + WinRT。
 # 封面优先取 SMTC 缩略图；取不到时按歌名+艺人从 Apple iTunes 目录补图并缓存。
@@ -68,7 +68,7 @@ function Write-Log([string]$message) {
         Add-Content -Path $script:logPath -Value $line -Encoding UTF8
     } catch { }
 }
-Write-Log 'widget starting (v2.2.5)'
+Write-Log 'widget starting (v2.3.2)'
 $script:settingsPath = Join-Path $script:appDir 'settings.json'
 $script:settings = [ordered]@{ corner = 'BottomRight'; opacity = 0.82; topmost = $true; left = $null; top = $null; mode = 'Card' }
 if (Test-Path $script:settingsPath) {
@@ -118,9 +118,7 @@ $script:basePositionAt = [DateTime]::Now
 $script:prevIsPlaying = $false
 $script:forceResync = $true
 $script:currentAppId = ''
-$script:artworkJob = $null
-$script:artworkJobKey = ''
-$script:artworkJobCacheKey = ''
+$script:artworkJobs = @()
 $script:artworkFailed = $false
 $script:artworkCacheKey = ''
 $script:anchorPos = 0
@@ -128,6 +126,7 @@ $script:anchorAt = [DateTime]::Now
 $script:lastRawPos = -999
 $script:lastPosLogAt = [DateTime]::MinValue
 $script:uiaPattern = $null
+$script:favTracks = @{}
 
 function Get-Session {
     if ($null -eq $script:manager) {
@@ -135,15 +134,33 @@ function Get-Session {
             ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) `
             ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
     }
-    $current = $script:manager.GetCurrentSession()
-    if ($null -ne $current) { return $current }
-    # 当前会话为空时，退而找任意一个正在播放的会话
+    # 给所有会话打分选最优：正在播放的音乐软件优先，
+    # 浏览器那种「一个网站正在播放媒体 / 未知艺人」占位会话垫底
+    $best = $null
+    $bestScore = -1
     foreach ($s in $script:manager.GetSessions()) {
         try {
-            if ($s.GetPlaybackInfo().PlaybackStatus -eq 'Playing') { return $s }
+            $score = 0
+            $status = [string]$s.GetPlaybackInfo().PlaybackStatus
+            if ($status -eq 'Playing') { $score += 100 }
+            elseif ($status -eq 'Paused') { $score += 30 }
+            $appId = [string]$s.SourceAppUserModelId
+            if ($appId -match 'AppleMusic|SodaMusic|Spotify|汽水|QQMusic|CloudMusic|KuGou') {
+                $score += 50
+            }
+            $p = Await-WinRT ($s.TryGetMediaPropertiesAsync()) `
+                ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+            $t = [string]$p.Title
+            $a = [string]$p.Artist
+            if ($t -and $t -notmatch '一个网站正在播放媒体|未知|Untitled|正在播放媒体') { $score += 40 }
+            if ($a -and $a -ne '未知艺人') { $score += 20 }
+            # 粘性：当前歌曲所在软件还在放就不轻易切走，避免来回跳
+            if ($appId -eq $script:currentAppId -and $status -eq 'Playing') { $score += 15 }
+            if ($score -gt $bestScore) { $bestScore = $score; $best = $s }
         } catch { }
     }
-    return $null
+    if ($null -ne $best) { return $best }
+    return $script:manager.GetCurrentSession()
 }
 
 # ---------- 界面 ----------
@@ -281,6 +298,7 @@ function Get-Session {
             <Button x:Name="PrevBtn" ToolTip="上一首"/>
             <Button x:Name="PlayBtn" ToolTip="播放 / 暂停" FontSize="20" Width="48"/>
             <Button x:Name="NextBtn" ToolTip="下一首"/>
+            <Button x:Name="FavBtn" ToolTip="收藏 / 喜爱" FontFamily="Segoe UI" FontSize="17"/>
           </StackPanel>
         </StackPanel>
       </Grid>
@@ -312,6 +330,7 @@ function Get-Session {
           <Button x:Name="BarPrevBtn" ToolTip="上一首" Width="34" Height="34" FontSize="13"/>
           <Button x:Name="BarPlayBtn" ToolTip="播放 / 暂停" Width="38" Height="38" FontSize="16"/>
           <Button x:Name="BarNextBtn" ToolTip="下一首" Width="34" Height="34" FontSize="13"/>
+          <Button x:Name="BarFavBtn" ToolTip="收藏 / 喜爱" Width="34" Height="34" FontFamily="Segoe UI" FontSize="15"/>
         </StackPanel>
       </Grid>
       <!-- 播放条底部细进度线，可点击/拖动 -->
@@ -340,7 +359,7 @@ $ui = @{}
 foreach ($name in 'Root','BgLayer','BgArt','OverlayRect','SheenCanvas','Sheen','ArtBorder','ArtPlaceholder','TitleText','ArtistText',
                   'ProgressGrid','ProgressFill','ProgressThumb','PosText','DurText','PrevBtn','PlayBtn','NextBtn',
                   'CardGrid','BarGrid','BarArtBorder','BarArtPlaceholder','BarTitle','BarArtist',
-                  'BarPrevBtn','BarPlayBtn','BarNextBtn','BarProgressGrid','BarProgressFill') {
+                  'BarPrevBtn','BarPlayBtn','BarNextBtn','FavBtn','BarFavBtn','BarProgressGrid','BarProgressFill') {
     $ui[$name] = $script:window.FindName($name)
 }
 $ui.PrevBtn.Content = [char]0xE892
@@ -349,6 +368,8 @@ $ui.NextBtn.Content = [char]0xE893
 $ui.BarPrevBtn.Content = [char]0xE892
 $ui.BarPlayBtn.Content = [char]0xE768
 $ui.BarNextBtn.Content = [char]0xE893
+$ui.FavBtn.Content = [char]0x2661
+$ui.BarFavBtn.Content = [char]0x2661
 
 # 圆角裁剪 + DWM 亚克力液态玻璃底 + 鼠标光泽
 $script:window.Add_Loaded({
@@ -546,7 +567,7 @@ function Search-ITunes([string]$term, [string]$country, [string]$entity) {
     $encoded = [Uri]::EscapeDataString($term)
     $url = "https://itunes.apple.com/search?term=$encoded&entity=$entity&limit=5&country=$country"
     try {
-        $result = Invoke-RestMethod -Uri $url -TimeoutSec 3
+        $result = Invoke-RestMethod -Uri $url -TimeoutSec 2
         Write-Log "iTunes search [$country/$entity] '$term' -> $($result.resultCount) results"
         if ($result.resultCount -ge 1) { return @($result.results) }
     } catch {
@@ -562,7 +583,7 @@ function Get-ArtworkFromDeezer([string]$cleanTitle, [string]$artistMain, [string
         $normArtist = Normalize-Text $artistMain
         $normAlbum = Normalize-Text $albumPart
         $term = [Uri]::EscapeDataString("$cleanTitle $artistMain")
-        $result = Invoke-RestMethod -TimeoutSec 3 -Uri "https://api.deezer.com/search?q=$term&limit=10"
+        $result = Invoke-RestMethod -TimeoutSec 2 -Uri "https://api.deezer.com/search?q=$term&limit=10"
         $best = $null; $bestScore = 0
         foreach ($r in @($result.data)) {
             $score = 0
@@ -583,7 +604,7 @@ function Get-ArtworkFromDeezer([string]$cleanTitle, [string]$artistMain, [string
         }
         Write-Log "Deezer search '$cleanTitle $artistMain' -> best score $bestScore"
         if ($null -ne $best -and $bestScore -ge 6) {
-            $coverUrl = if ($best.album.cover_xl) { $best.album.cover_xl } else { $best.album.cover_big }
+            $coverUrl = if ($best.album.cover_medium) { $best.album.cover_medium } else { $best.album.cover_big }
             if ($coverUrl) {
                 $client = New-Object System.Net.WebClient
                 $bytes = $client.DownloadData($coverUrl)
@@ -598,7 +619,94 @@ function Get-ArtworkFromDeezer([string]$cleanTitle, [string]$artistMain, [string
     return $null
 }
 
-function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
+
+function Get-BestCandidate($candidates, [string]$cleanTitle, [string]$artistMain, [string]$albumPart) {
+    $normTitle = Normalize-Text $cleanTitle
+    $normArtist = Normalize-Text $artistMain
+    $normAlbum = Normalize-Text $albumPart
+    $best = $null; $bestScore = 0
+    foreach ($r in @($candidates)) {
+        $score = 0
+        $rTitle = Normalize-Text ([string]$r.Title)
+        $rArtist = Normalize-Text ([string]$r.Artist)
+        $rAlbum = Normalize-Text ([string]$r.Album)
+        $titleMatch = $rTitle -and $normTitle -and ($rTitle.Contains($normTitle) -or $normTitle.Contains($rTitle))
+        $artistMatch = $rArtist -and $normArtist -and ($rArtist.Contains($normArtist) -or $normArtist.Contains($rArtist))
+        $albumMatch = $rAlbum -and $normAlbum -and ($rAlbum.Contains($normAlbum) -or $normAlbum.Contains($rAlbum))
+        if ($titleMatch) { $score += 3 }
+        if ($artistMatch) { $score += 3 }
+        if ($albumMatch) { $score += 3 }
+        if ($rTitle -eq $normTitle) { $score += 2 }
+        if ($rArtist -eq $normArtist) { $score += 2 }
+        if ($normAlbum -and $rAlbum -eq $normAlbum) { $score += 3 }
+        if ($artistMain -ne '未知艺人' -and -not $artistMatch -and -not $albumMatch) { $score = 0 }
+        if ($score -gt $bestScore) { $bestScore = $score; $best = $r }
+    }
+    return @{ Best = $best; Score = $bestScore }
+}
+
+function Get-ArtworkFromQQ([string]$cleanTitle, [string]$artistMain, [string]$albumPart) {
+    try {
+        $term = [Uri]::EscapeDataString("$cleanTitle $artistMain")
+        $url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298&new_json=1&remoteplace=txt.yqq.song&t=0&aggr=1&cr=1&catZhida=1&lossless=0&flag_qc=0&p=1&n=10&w=$term&g_tk=5381&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0"
+        $result = Invoke-RestMethod -TimeoutSec 2 -Uri $url -Headers @{ Referer = 'https://y.qq.com/' }
+        $candidates = @()
+        foreach ($r in @($result.data.song.list)) {
+            if (-not $r.albummid) { continue }
+            $candidates += @{
+                Title = [string]$r.songname
+                Artist = (@($r.singer) | ForEach-Object { $_.name }) -join ' '
+                Album = [string]$r.albumname
+                Cover = "https://y.gtimg.cn/music/photo_new/T002R300x300M000$($r.albummid).jpg"
+                Duration = if ($r.interval) { [double]$r.interval } else { 0 }
+            }
+        }
+        $picked = Get-BestCandidate $candidates $cleanTitle $artistMain $albumPart
+        Write-Log "QQ search '$cleanTitle $artistMain' -> best score $($picked.Score)"
+        if ($null -ne $picked.Best -and $picked.Score -ge 6) {
+            $client = New-Object System.Net.WebClient
+            $bytes = $client.DownloadData($picked.Best.Cover)
+            Write-Log "artwork from QQ (score $($picked.Score)): $($bytes.Length) bytes"
+            return @{ Bytes = $bytes; Duration = [double]$picked.Best.Duration }
+        }
+    } catch {
+        Write-Log "QQ search failed: $($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Get-ArtworkFromKugou([string]$cleanTitle, [string]$artistMain, [string]$albumPart) {
+    try {
+        $term = [Uri]::EscapeDataString("$cleanTitle $artistMain")
+        $url = "https://songsearch.kugou.com/song_search_v2?keyword=$term&page=1&pagesize=10&platform=WebFilter"
+        $result = Invoke-RestMethod -TimeoutSec 2 -Uri $url
+        $candidates = @()
+        foreach ($r in @($result.data.lists)) {
+            $cover = [string]$r.Image
+            if (-not $cover) { continue }
+            $candidates += @{
+                Title = [string]$r.SongName
+                Artist = [string]$r.SingerName
+                Album = [string]$r.AlbumName
+                Cover = $cover -replace '\{size\}', '240'
+                Duration = if ($r.Duration) { [double]$r.Duration } else { 0 }
+            }
+        }
+        $picked = Get-BestCandidate $candidates $cleanTitle $artistMain $albumPart
+        Write-Log "Kugou search '$cleanTitle $artistMain' -> best score $($picked.Score)"
+        if ($null -ne $picked.Best -and $picked.Score -ge 6) {
+            $client = New-Object System.Net.WebClient
+            $bytes = $client.DownloadData($picked.Best.Cover)
+            Write-Log "artwork from Kugou (score $($picked.Score)): $($bytes.Length) bytes"
+            return @{ Bytes = $bytes; Duration = [double]$picked.Best.Duration }
+        }
+    } catch {
+        Write-Log "Kugou search failed: $($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Get-ArtworkFromCatalog([string]$title, [string]$artist, [string]$source = 'All') {
     # Apple Music 把艺人和专辑拼在 Artist 字段里，如「泽野弘之 — 「進撃の巨人」Season3 ...」
     $cleanTitle = ($title -replace '<[^>]*>', '' -replace '\s+', ' ').Trim()
     $parts = $artist -split '\s+[—–-]\s+', 2
@@ -609,11 +717,11 @@ function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
     $normArtist = Normalize-Text $artistMain
     $normAlbum = Normalize-Text $albumPart
 
-    # 中文歌先查网易云（覆盖和速度都比 iTunes 中国区好），命中直接返回
-    if ("$cleanTitle$artistMain" -match '[\u4e00-\u9fff]') {
+    # 中文歌查网易云（覆盖和速度都比 iTunes 中国区好）
+    if ($source -in 'All','NetEase' -and "$cleanTitle$artistMain" -match '[\u4e00-\u9fff]') {
         try {
             $body = @{ s = "$cleanTitle $artistMain"; type = 1; offset = 0; total = 'true'; limit = 5; csrf_token = '' }
-            $netease = Invoke-RestMethod -Method Post -TimeoutSec 3 `
+            $netease = Invoke-RestMethod -Method Post -TimeoutSec 2 `
                 -Uri 'https://music.163.com/api/search/get/web?csrf_token=' -Body $body `
                 -Headers @{ Referer = 'https://music.163.com/'; 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
             $bestSong = $null; $bestSongScore = 0
@@ -632,7 +740,7 @@ function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
             Write-Log "NetEase search '$cleanTitle $artistMain' -> best score $bestSongScore"
             if ($null -ne $bestSong -and $bestSongScore -ge 6 -and $bestSong.album.picUrl) {
                 $client = New-Object System.Net.WebClient
-                $bytes = $client.DownloadData("$($bestSong.album.picUrl)?param=400y400")
+                $bytes = $client.DownloadData("$($bestSong.album.picUrl)?param=250y250")
                 $durationSec = if ($bestSong.duration) { [double]$bestSong.duration / 1000 } else { 0 }
                 Write-Log "artwork from NetEase (score $bestSongScore): $($bytes.Length) bytes"
                 return @{ Bytes = $bytes; Duration = $durationSec }
@@ -642,8 +750,22 @@ function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
         }
     }
 
-    $deezerArt = Get-ArtworkFromDeezer $cleanTitle $artistMain $albumPart
-    if ($null -ne $deezerArt) { return $deezerArt }
+    if ($source -in 'All','QQ') {
+        $qqArt = Get-ArtworkFromQQ $cleanTitle $artistMain $albumPart
+        if ($null -ne $qqArt) { return $qqArt }
+        if ($source -eq 'QQ') { throw 'no artwork from QQ' }
+    }
+    if ($source -in 'All','Kugou') {
+        $kugouArt = Get-ArtworkFromKugou $cleanTitle $artistMain $albumPart
+        if ($null -ne $kugouArt) { return $kugouArt }
+        if ($source -eq 'Kugou') { throw 'no artwork from Kugou' }
+    }
+    if ($source -in 'All','Deezer') {
+        $deezerArt = Get-ArtworkFromDeezer $cleanTitle $artistMain $albumPart
+        if ($null -ne $deezerArt) { return $deezerArt }
+        if ($source -eq 'Deezer') { throw 'no artwork from Deezer' }
+    }
+    if ($source -eq 'NetEase') { throw 'no artwork from NetEase' }
 
     # iTunes 多地区并行查询，不再逐个等
     $isKana = "$cleanTitle$artistMain" -match '[\u3040-\u30ff]'
@@ -662,7 +784,7 @@ function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
         $encoded = [Uri]::EscapeDataString($term)
         $url = "https://itunes.apple.com/search?term=$encoded&entity=$entity&limit=5&country=$country"
         try {
-            $result = Invoke-RestMethod -Uri $url -TimeoutSec 3
+            $result = Invoke-RestMethod -Uri $url -TimeoutSec 2
             return @($result.results)
         } catch { return @() }
     }
@@ -707,7 +829,7 @@ function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
 
     if ($null -ne $best -and $bestScore -ge 6) {
         $durationSec = if ($best.trackTimeMillis) { [double]$best.trackTimeMillis / 1000 } else { 0 }
-        $artUrl = $best.artworkUrl100 -replace '100x100bb', '400x400bb'
+        $artUrl = $best.artworkUrl100 -replace '100x100bb', '250x250bb'
         $client = New-Object System.Net.WebClient
         $bytes = $client.DownloadData($artUrl)
         Write-Log "artwork from iTunes catalog (score $bestScore): $($bytes.Length) bytes"
@@ -720,11 +842,11 @@ function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
             $query = [Uri]::EscapeDataString("release:`"$albumPart`" AND artist:`"$artistMain`"")
             $mb = Invoke-RestMethod -TimeoutSec 5 `
                 -Uri "https://musicbrainz.org/ws/2/release/?query=$query&fmt=json&limit=3" `
-                -Headers @{ 'User-Agent' = 'MuseMusicWidget/2.2.5 (desktop widget)' }
+                -Headers @{ 'User-Agent' = 'MuseMusicWidget/2.3.2 (desktop widget)' }
             foreach ($release in @($mb.releases)) {
                 try {
                     $client = New-Object System.Net.WebClient
-                    $client.Headers.Add('User-Agent', 'MuseMusicWidget/2.2.5 (desktop widget)')
+                    $client.Headers.Add('User-Agent', 'MuseMusicWidget/2.3.2 (desktop widget)')
                     $bytes = $client.DownloadData("https://coverartarchive.org/release/$($release.id)/front-500")
                     if ($bytes.Length -gt 1000) {
                         Write-Log "artwork from Cover Art Archive: $($bytes.Length) bytes"
@@ -741,8 +863,12 @@ function Get-ArtworkFromCatalog([string]$title, [string]$artist) {
 
 # 目录补图放到后台线程，界面和进度条不冻结
 function Start-CatalogJob([string]$title, [string]$artist) {
-    $jobScript = @"
-param(`$title, `$artist, `$logPath)
+    # 三个封面源并行竞速，谁先查到对的用谁
+    $sources = @('QQ', 'Kugou', 'Deezer', 'ITunes')
+    if ("$title$artist" -match '[\u4e00-\u9fff]') { $sources = @('NetEase') + $sources }
+    foreach ($source in $sources) {
+        $jobScript = @"
+param(`$title, `$artist, `$logPath, `$source)
 function Write-Log([string]`$message) {
     try {
         `$line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), `$message
@@ -752,58 +878,64 @@ function Write-Log([string]`$message) {
 function Normalize-Text { $((Get-Command Normalize-Text).Definition) }
 function Search-ITunes { $((Get-Command Search-ITunes).Definition) }
 function Get-ArtworkFromDeezer { $((Get-Command Get-ArtworkFromDeezer).Definition) }
+function Get-BestCandidate { $((Get-Command Get-BestCandidate).Definition) }
+function Get-ArtworkFromQQ { $((Get-Command Get-ArtworkFromQQ).Definition) }
+function Get-ArtworkFromKugou { $((Get-Command Get-ArtworkFromKugou).Definition) }
 function Get-ArtworkFromCatalog { $((Get-Command Get-ArtworkFromCatalog).Definition) }
-Get-ArtworkFromCatalog `$title `$artist
+Get-ArtworkFromCatalog `$title `$artist `$source
 "@
-    $ps = [powershell]::Create()
-    $ps.AddScript($jobScript).AddArgument($title).AddArgument($artist).AddArgument($script:logPath) | Out-Null
-    $script:artworkJob = @{ PS = $ps; Handle = $ps.BeginInvoke() }
-    $script:artworkJobKey = $script:trackKey
-    $script:artworkJobCacheKey = $script:artworkCacheKey
-    Write-Log 'catalog artwork job started in background'
+        $ps = [powershell]::Create()
+        $ps.AddScript($jobScript).AddArgument($title).AddArgument($artist).
+            AddArgument($script:logPath).AddArgument($source) | Out-Null
+        $script:artworkJobs += @{
+            PS = $ps; Handle = $ps.BeginInvoke(); Source = $source
+            Key = $script:trackKey; CacheKey = $script:artworkCacheKey
+        }
+    }
+    Write-Log "catalog artwork jobs started in parallel: $($sources -join ', ')"
 }
 
 function Check-CatalogJob {
-    if ($null -eq $script:artworkJob) { return }
-    if (-not $script:artworkJob.Handle.IsCompleted) { return }
-    $job = $script:artworkJob
-    $jobKey = $script:artworkJobKey
-    $jobCacheKey = $script:artworkJobCacheKey
-    $script:artworkJob = $null
-    $script:artworkJobKey = ''
-    $script:artworkJobCacheKey = ''
-    try {
-        $results = $job.PS.EndInvoke($job.Handle)
-        if ($jobKey -ne $script:trackKey -or $script:artworkReady) {
-            # 上一首的封面也存进专辑缓存，下次同专辑秒出
-            $late = @($results)[0]
-            if ($null -ne $late -and $null -ne $late.Bytes -and $jobCacheKey) {
-                try { [IO.File]::WriteAllBytes((Get-CachePath $jobCacheKey), [byte[]]$late.Bytes) } catch { }
+    if ($script:artworkJobs.Count -eq 0) { return }
+    $remaining = @()
+    foreach ($job in $script:artworkJobs) {
+        if (-not $job.Handle.IsCompleted) { $remaining += $job; continue }
+        try {
+            $results = $job.PS.EndInvoke($job.Handle)
+            $result = @($results)[0]
+            if ($null -ne $result -and $null -ne $result.Bytes) {
+                $bytes = [byte[]]$result.Bytes
+                try { [IO.File]::WriteAllBytes((Get-CachePath $job.CacheKey), $bytes) } catch { }
+                if ($job.Key -eq $script:trackKey -and -not $script:artworkReady) {
+                    if ($result.Duration -gt 0) { $script:fallbackDurationSec = [double]$result.Duration }
+                    Set-ArtworkFromBytes $bytes
+                    Write-Log "catalog artwork applied from $($job.Source)"
+                } else {
+                    Write-Log "catalog artwork from $($job.Source) cached only"
+                }
             }
-            Write-Log 'catalog artwork arrived for previous track, cached only'
-            return
+        } catch {
+            Write-Log "catalog job $($job.Source) failed: $($_.Exception.Message)"
+        } finally {
+            try { $job.PS.Dispose() } catch { }
         }
-        $result = @($results)[0]
-        if ($null -eq $result -or $null -eq $result.Bytes) { throw 'catalog returned no artwork' }
-        $bytes = [byte[]]$result.Bytes
-        if ($result.Duration -gt 0) { $script:fallbackDurationSec = [double]$result.Duration }
-        Set-ArtworkFromBytes $bytes
-        try { [IO.File]::WriteAllBytes((Get-CachePath $jobCacheKey), $bytes) } catch { }
-        Write-Log 'catalog artwork applied'
-    } catch {
-        Write-Log "catalog artwork job failed: $($_.Exception.Message)"
+    }
+    $script:artworkJobs = $remaining
+    # 当前歌曲的所有来源都失败才放弃
+    $pendingForTrack = @($remaining | Where-Object { $_.Key -eq $script:trackKey })
+    if (-not $script:artworkReady -and -not $script:artworkFailed -and
+        $script:artworkAttempts -gt 0 -and $pendingForTrack.Count -eq 0 -and
+        $remaining.Count -eq 0) {
         $script:artworkAttempts = 6
         $script:artworkFailed = $true
         Clear-Artwork
-    } finally {
-        try { $job.PS.Dispose() } catch { }
     }
 }
 
 function Update-Artwork($props, [string]$title, [string]$artist) {
     Check-CatalogJob
     if ($script:artworkReady -or $script:artworkFailed) { return }
-    if ($null -ne $script:artworkJob) {
+    if (@($script:artworkJobs | Where-Object { $_.Key -eq $script:trackKey }).Count -gt 0) {
         # 后台补图期间继续试系统缩略图，万一播放器补上了就直接用
         try {
             $bytes = Get-ArtworkFromSmtc $props.Thumbnail
@@ -893,6 +1025,7 @@ function Update-Widget {
             $ui.BarTitle.Text = $title
             $ui.BarArtist.Text = $artist
             Clear-Artwork
+            Update-FavButton
             $script:currentAppId = [string]$script:session.SourceAppUserModelId
             if ($artist -eq '未知艺人') { $script:artworkFailed = $true }
             Write-Log "track: $title - $artist (app: $($script:session.SourceAppUserModelId))"
@@ -986,6 +1119,106 @@ function Invoke-MediaCommand([string]$method) {
         }
     } catch { }
 }
+
+# 收藏/喜爱：SMTC 没有这个接口，改用 UIA 点播放器窗口里的收藏按钮
+function Invoke-Favorite {
+    $procName = $null
+    if ($script:currentAppId -match 'AppleMusic') { $procName = 'AppleMusic' }
+    elseif ($script:currentAppId -match 'SodaMusic|汽水') { $procName = 'Soda|汽水|Qishui' }
+    elseif ($script:currentAppId -match 'Spotify') { $procName = 'Spotify' }
+    if (-not $procName) {
+        Write-Log "favorite: unsupported app $($script:currentAppId)"
+        return
+    }
+    try {
+        Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+        Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $root = [System.Windows.Automation.AutomationElement]::RootElement
+        $window = $null
+        $procs = @(Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessName -match $procName })
+        Write-Log "favorite: processes matching $procName : $(($procs | ForEach-Object { $_.ProcessName }) -join ',')"
+        foreach ($proc in $procs) {
+            $cond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $proc.Id)
+            $candidate = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $cond)
+            if ($null -ne $candidate) { $window = $candidate; break }
+        }
+        if ($null -eq $window) {
+            # 兜底：按窗口标题找
+            $titlePattern = if ($procName -eq 'SodaMusic') { '汽水' } else { $procName }
+            foreach ($child in $root.FindAll([System.Windows.Automation.TreeScope]::Children,
+                    [System.Windows.Automation.Condition]::TrueCondition)) {
+                if ([string]$child.Current.Name -match $titlePattern) { $window = $child; break }
+            }
+        }
+        if ($null -eq $window) { Write-Log 'favorite: player window not found'; return }
+        Write-Log "favorite: window '$($window.Current.Name)'"
+        if ($procName -match 'Soda') {
+            # 汽水音乐是 Electron 界面，UIA 里没有按钮；用它的收藏快捷键 Ctrl+L
+            if (-not ('MuseWin32' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class MuseWin32 {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+}
+'@
+            }
+            $hwnd = [IntPtr]$window.Current.NativeWindowHandle
+            if ([MuseWin32]::IsIconic($hwnd)) { [MuseWin32]::ShowWindow($hwnd, 9) | Out-Null }
+            [MuseWin32]::SetForegroundWindow($hwnd) | Out-Null
+            Start-Sleep -Milliseconds 150
+            [System.Windows.Forms.SendKeys]::SendWait('^l')
+            Write-Log 'favorite: sent Ctrl+L to SodaMusic'
+            $script:favTracks[$script:trackKey] = -not $script:favTracks[$script:trackKey]
+            Update-FavButton
+            return
+        }
+        $btnCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Button)
+        $buttons = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+        $pattern = '喜爱|喜欢|收藏|Favorite|Favourite|Like|Add to Library|添加到资料库|加入收藏'
+        $names = @()
+        foreach ($btn in $buttons) {
+            $name = [string]$btn.Current.Name
+            $autoId = [string]$btn.Current.AutomationId
+            if ($name) { $names += $name }
+            if ($name -match $pattern -or $autoId -match 'favorite|like|love') {
+                $invoke = $null
+                if ($btn.TryGetCurrentPattern(
+                        [System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
+                    $invoke.Invoke()
+                    Write-Log "favorite: invoked '$name' ($autoId) in $procName"
+                    $script:favTracks[$script:trackKey] = -not $script:favTracks[$script:trackKey]
+                    Update-FavButton
+                    return
+                }
+            }
+        }
+        Write-Log "favorite: no matching button in $procName; buttons: $($names -join ' | ')"
+    } catch {
+        Write-Log "favorite failed: $($_.Exception.Message)"
+    }
+}
+
+function Update-FavButton {
+    $faved = [bool]$script:favTracks[$script:trackKey]
+    $glyph = if ($faved) { [char]0x2665 } else { [char]0x2661 }
+    $ui.FavBtn.Content = $glyph
+    $ui.BarFavBtn.Content = $glyph
+    $color = if ($faved) { '#FF5C8A' } else { 'White' }
+    $brush = New-Object System.Windows.Media.BrushConverter
+    $ui.FavBtn.Foreground = $brush.ConvertFromString($color)
+    $ui.BarFavBtn.Foreground = $brush.ConvertFromString($color)
+}
+
+$ui.FavBtn.Add_Click({ Invoke-Favorite })
+$ui.BarFavBtn.Add_Click({ Invoke-Favorite })
 $ui.PlayBtn.Add_Click({ Invoke-MediaCommand 'TryTogglePlayPauseAsync' })
 $ui.NextBtn.Add_Click({ Invoke-MediaCommand 'TrySkipNextAsync' })
 $ui.PrevBtn.Add_Click({ Invoke-MediaCommand 'TrySkipPreviousAsync' })
@@ -1019,6 +1252,7 @@ function Seek-ViaAppleUIA([double]$ratio) {
                 return $true
             } catch {
                 $script:uiaPattern = $null
+$script:favTracks = @{}
             }
         }
         Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
@@ -1303,7 +1537,7 @@ $script:window.Opacity = 0
 Apply-Mode
 
 $timer = New-Object System.Windows.Threading.DispatcherTimer
-$timer.Interval = [TimeSpan]::FromMilliseconds(250)
+$timer.Interval = [TimeSpan]::FromMilliseconds(200)
 $timer.Add_Tick({ Update-Widget })
 
 # 100ms 本地插值，让进度条平滑实时移动，不必等播放器汇报
